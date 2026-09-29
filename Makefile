@@ -8,7 +8,7 @@ help:
 
 .PHONY: all
 ## all: symlink every config
-all: wezterm tmux nvim zsh git git-identity wakatime agents
+all: wezterm tmux nvim zsh git git-identity wakatime agents skills
 
 .PHONY: wezterm
 ## wezterm: terminal emulator written in rust
@@ -88,6 +88,16 @@ agents:
 	@ln -fs "$(CURDIR)/prompts/AGENTS.md" $(HOME)/.claude/CLAUDE.md;
 	@mkdir -p $(CONFIG_PATH)/opencode;
 	@ln -fs "$(CURDIR)/prompts/AGENTS.md" $(CONFIG_PATH)/opencode/AGENTS.md;
+
+.PHONY: skills
+## skills: agent skills (each skills/<name>/ dir symlinked for claude and opencode)
+skills:
+	@mkdir -p $(HOME)/.claude/skills $(CONFIG_PATH)/opencode/skills;
+	@for d in $(CURDIR)/skills/*/; do \
+		n=$$(basename $$d); \
+		ln -fns "$${d%/}" $(HOME)/.claude/skills/$$n; \
+		ln -fns "$${d%/}" $(CONFIG_PATH)/opencode/skills/$$n; \
+	done
 
 .PHONY: lint
 ## lint: run shellcheck on shell scripts
