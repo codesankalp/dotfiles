@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Audit or remove linked git worktrees of every repo in a folder.
+#   cleanup_worktrees audit [dir]            one line per worktree with a verdict
+#   cleanup_worktrees remove <worktree>...   remove, keeping branches
+set -euo pipefail
+
+# Working directories of all processes; a worktree someone sits in must stay.
+busy_dirs() { lsof -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true; }
+
+# Why removing this worktree would lose or disrupt something; empty if safe.
+blocker() {
+  local wt=$1 all=$2 busy=$3 n
+  if [ -n "$(git -C "$wt" worktree list --porcelain | awk -v w="worktree $wt" '$0==w{f=1;next} /^$/{f=0} f&&/^locked/')" ]; then echo "locked"; return; fi
+  if grep -qxF "$wt" <<<"$busy" || grep -qF "$wt/" <<<"$busy"; then echo "in use by a process"; return; fi
+  if grep -qF "$wt/" <<<"$all"; then echo "contains another worktree"; return; fi
+  n=$(git -C "$wt" status --porcelain | wc -l | tr -d ' ')
+  if [ "$n" != 0 ]; then echo "$n uncommitted or untracked files"; return; fi
+  if [ -z "$(git -C "$wt" branch --show-current)" ]; then
+    n=$(git -C "$wt" rev-list --count HEAD --not --branches --remotes --tags)
+    if [ "$n" != 0 ]; then echo "detached with $n commits on no ref"; return; fi
+  fi
+}
+
+# Every linked worktree in scope for folder $1: all worktrees of a clone that
+# lives under it, and only the ones under it when the main clone is elsewhere.
+list_worktrees() {
+  local root=$1 dotgit list main
+  {
+    find "$root" -maxdepth 5 \( -name node_modules -o -name target -o -name vendor \) -prune \
+      -o -name .git -print -prune 2>/dev/null
+    # A folder inside a clone has no .git below it.
+    if [ -z "$(find "$root" -maxdepth 5 -name .git -print -quit 2>/dev/null)" ]; then
+      git -C "$root" rev-parse --show-toplevel 2>/dev/null | sed 's|$|/.git|'
+    fi
+  } | while read -r dotgit; do
+    list=$(git -C "${dotgit%/.git}" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p') || continue
+    main=$(head -1 <<<"$list")
+    if [[ "$main/" == "$root/"* || "$root/" == "$main/"* ]]; then
+      tail -n +2 <<<"$list"
+    else
+      tail -n +2 <<<"$list" | awk -v r="$root/" 'index($0 "/", r) == 1'
+    fi
+  done | sort -u
+}
+
+# "host<TAB>path" of a remote, empty for local or missing remotes.
+remote_of() {
+  local url host path
+  url=$(git -C "$1" remote get-url "$2" 2>/dev/null) || return 0
+  if [[ $url =~ ^(https?|ssh|git)://([^/@]*@)?([^/:]+)(:[0-9]+)?/(.+)$ ]]; then
+    host=${BASH_REMATCH[3]} path=${BASH_REMATCH[5]}
+    if [ "${BASH_REMATCH[1]}" = ssh ]; then host=$(ssh_host "$host"); fi
+  elif [[ $url =~ ^([^/@]*@)?([^/:]+):(.+)$ ]]; then
+    host=$(ssh_host "${BASH_REMATCH[2]}") path=${BASH_REMATCH[3]}
+  else
+    return 0
+  fi
+  case $host in
+    ssh.github.com) host=github.com ;;
+    altssh.gitlab.com) host=gitlab.com ;;
+  esac
+  path=${path%/}
+  printf '%s\t%s\n' "$host" "${path%.git}"
+}
+
+# Remotes often use an alias from ~/.ssh/config instead of the real host.
+ssh_host() {
+  local real
+  real=$(ssh -G "$1" 2>/dev/null | awk '$1=="hostname"{print $2; exit}') || true
+  echo "${real:-$1}"
+}
+
+forge_of() {
+  case $1 in
+    *github*) echo github ;;
+    *gitlab*) echo gitlab ;;
+    *)
+      if gh auth status --hostname "$1" >/dev/null 2>&1; then echo github
+      elif glab auth status --hostname "$1" >/dev/null 2>&1; then echo gitlab
+      else echo unknown
+      fi ;;
+  esac
+}
+
+# Rows are "host<TAB>path<TAB>branch<TAB>state<TAB>number"; state is opened,
+# merged, closed, or failed when the forge could not be asked.
+
+# One Orbit query covers every gitlab.com branch.
+orbit_lookup() {
+  local projects branches out
+  projects=$(cut -f2 <<<"$1" | sort -u | jq -Rsc 'split("\n")|map(select(. != ""))')
+  branches=$(cut -f3 <<<"$1" | sort -u | jq -Rsc 'split("\n")|map(select(. != ""))')
+  out=$(glab orbit query --response-format raw "MATCH (mr:MergeRequest)-[:IN_PROJECT]->(p:Project) WHERE p.full_path IN $projects AND mr.source_branch IN $branches RETURN mr.source_branch, mr.state, mr.iid, p.full_path LIMIT 1000" 2>/dev/null) || return 1
+  jq -r '.result
+    | if .pagination.has_more then error("merge request list truncated") else . end
+    | (.nodes | map(select(.type=="Project")) | map({(.id): .full_path}) | add // {}) as $p
+    | (.edges | map({(.from_id): .to_id}) | add // {}) as $in
+    | .nodes[] | select(.type=="MergeRequest")
+    | ["gitlab.com", $p[$in[.id]], .source_branch, .state, .iid] | @tsv' <<<"$out"
+}
+
+# One branch on GitHub or on any GitLab host.
+branch_lookup() {
+  local host=$1 path=$2 branch=$3 out filter
+  if [ "$(forge_of "$host")" = github ]; then
+    out=$(gh pr list -R "$host/$path" --head "$branch" --state all --limit 100 --json state,number 2>/dev/null) &&
+      filter='.[] | [(.state | ascii_downcase | sub("^open$"; "opened")), .number]'
+  else
+    out=$(glab api --hostname "$host" "projects/$(jq -rn --arg v "$path" '$v|@uri')/merge_requests?source_branch=$(jq -rn --arg v "$branch" '$v|@uri')&per_page=100" 2>/dev/null) &&
+      filter='.[] | [.state, .iid]'
+  fi || { printf '%s\t%s\t%s\tfailed\t-\n' "$host" "$path" "$branch"; return 0; }
+  jq -r --arg h "$host" --arg p "$path" --arg b "$branch" "$filter | [\$h, \$p, \$b] + . | @tsv" <<<"$out"
+}
+
+# MRs and PRs for "host<TAB>path<TAB>branch" lines.
+lookup() {
+  local orbit rest host path branch
+  orbit=$(awk -F'\t' '$1=="gitlab.com"' <<<"$1")
+  rest=$(awk -F'\t' '$1!="gitlab.com"' <<<"$1")
+  # Without Orbit, gitlab.com falls back to one API call per branch.
+  if [ -n "$orbit" ] && ! orbit_lookup "$orbit"; then rest+=$'\n'$orbit; fi
+  while IFS=$'\t' read -r host path branch; do
+    [ -n "$host" ] || continue
+    if [ "$(forge_of "$host")" = unknown ]; then
+      printf '%s\t%s\t%s\tfailed\t-\n' "$host" "$path" "$branch"
+    else
+      branch_lookup "$host" "$path" "$branch" &
+    fi
+  done <<<"$rest"
+  wait
+}
+
+# The repos that can hold an MR or PR: the fork, and its upstream if set.
+remotes_of() {
+  { remote_of "$1" origin; remote_of "$1" upstream; } | sort -u
+}
+
+audit() {
+  local root all busy wanted="" mrs="" wt branch why verdict mr rel days ignored remotes remote
+  root=$(cd "${1:-.}" && pwd -P)
+  all=$(list_worktrees "$root")
+  if [ -z "$all" ]; then echo "no linked worktrees under $root"; return; fi
+  busy=$(busy_dirs)
+  while read -r wt; do
+    [ -d "$wt" ] || continue
+    branch=$(git -C "$wt" branch --show-current)
+    # A PR from a fork's main would otherwise mark a main worktree as merged.
+    case $branch in ''|main|master) continue ;; esac
+    remotes=$(remotes_of "$wt")
+    while read -r remote; do
+      [ -z "$remote" ] || wanted+=$remote$'\t'$branch$'\n'
+    done <<<"$remotes"
+  done <<<"$all"
+  if [ -n "$wanted" ]; then mrs=$(lookup "$(sort -u <<<"$wanted" | sed '/^$/d')"); fi
+  echo "root: $root"
+  printf 'verdict\tworktree\tbranch\treason\n'
+  while read -r wt; do
+    rel=${wt#"$root"/}
+    if [ ! -d "$wt" ]; then printf 'PRUNE\t%s\t-\tdirectory is gone\n' "$rel"; continue; fi
+    branch=$(git -C "$wt" branch --show-current)
+    why=$(blocker "$wt" "$all" "$busy")
+    remotes=$(remotes_of "$wt")
+    # "state number" for this branch in any of its remote repos.
+    mr=$(awk -F'\t' -v b="$branch" 'NR==FNR {r[$1 FS $2]=1; next} ($1 FS $2) in r && $3==b {print $4" "$5}' \
+      <(echo "$remotes") <(echo "$mrs"))
+    days=$(( ($(date +%s) - $(git -C "$wt" log -1 --format=%ct)) / 86400 ))
+    if [ -n "$why" ]; then verdict=KEEP
+    elif grep -q '^opened' <<<"$mr"; then verdict=KEEP why="open MR/PR $(awk '$1=="opened"{print $2; exit}' <<<"$mr")"
+    elif grep -q '^failed' <<<"$mr"; then verdict=ASK why="MR/PR state unknown, last commit ${days}d ago"
+    elif [ -n "$mr" ]; then verdict=REMOVE why=$(head -1 <<<"$mr")
+    else verdict=ASK why="no MR/PR found, last commit ${days}d ago"
+    fi
+    # Removal deletes ignored files too, so surface the ones a person may have written.
+    ignored=$(git -C "$wt" ls-files -o -i --exclude-standard --directory |
+      grep -E '(^|/)\.env|\.(md|patch|diff)$' | grep -vE '(^|/)(node_modules|vendor|tmp|target)/' | head -3 | paste -sd, - || true)
+    [ -z "$ignored" ] || why+=" [ignored: $ignored]"
+    printf '%s\t%s\t%s\t%s\n' "$verdict" "$rel" "${branch:-(detached)}" "$why"
+  done <<<"$all" | sort
+}
+
+remove() {
+  local arg wt list repo all busy why removed=0 failed=0
+  busy=$(busy_dirs)
+  df -h . | awk 'NR==2{print "free before: "$4}'
+  for arg in "$@"; do
+    if ! wt=$(cd "$arg" 2>/dev/null && pwd -P); then echo "SKIP $arg: no such directory"; failed=$((failed+1)); continue; fi
+    list=$(git -C "$wt" worktree list --porcelain | sed -n 's/^worktree //p')
+    repo=$(head -1 <<<"$list")
+    all=$(tail -n +2 <<<"$list")
+    why=$(blocker "$wt" "$all" "$busy")
+    [ "$wt" != "$repo" ] || why="main checkout"
+    if [ -n "$why" ]; then echo "SKIP $arg: $why"; failed=$((failed+1)); continue; fi
+    if git -C "$repo" worktree remove "$wt"; then
+      removed=$((removed+1)); git -C "$repo" worktree prune
+    else failed=$((failed+1)); fi
+  done
+  df -h . | awk 'NR==2{print "free after: "$4}'
+  echo "removed $removed, skipped or failed $failed"
+}
+
+case ${1:-} in
+  audit) shift; audit "$@" ;;
+  remove) shift; [ $# -gt 0 ] || { echo "remove needs worktree paths" >&2; exit 2; }; remove "$@" ;;
+  *) echo "usage: $0 audit [dir] | remove <worktree>..." >&2; exit 2 ;;
+esac

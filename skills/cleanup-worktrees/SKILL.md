@@ -1,0 +1,1 @@
+../../prompts/cleanup-worktrees.md
