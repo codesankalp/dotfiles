@@ -90,13 +90,14 @@ agents:
 	@ln -fs "$(CURDIR)/prompts/AGENTS.md" $(CONFIG_PATH)/opencode/AGENTS.md;
 
 .PHONY: skills
-## skills: agent skills (each skills/<name>/ dir symlinked for claude and opencode)
+## skills: agent skills (each skills/<name>/ dir symlinked for claude, opencode and duo)
 skills:
-	@mkdir -p $(HOME)/.claude/skills $(CONFIG_PATH)/opencode/skills;
+	@mkdir -p $(HOME)/.claude/skills $(CONFIG_PATH)/opencode/skills $(HOME)/.agents/skills;
 	@for d in $(CURDIR)/skills/*/; do \
 		n=$$(basename $$d); \
 		ln -fns "$${d%/}" $(HOME)/.claude/skills/$$n; \
 		ln -fns "$${d%/}" $(CONFIG_PATH)/opencode/skills/$$n; \
+		ln -fns "$${d%/}" $(HOME)/.agents/skills/$$n; \
 	done
 
 .PHONY: lint

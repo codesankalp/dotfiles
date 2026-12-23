@@ -15,8 +15,8 @@ These are my personal configuration dotfiles for pretty much everything I use ac
 | `config/git/` | global `.gitconfig` |
 | `config/wakatime/` | WakaTime config (API key prompted on install) |
 | `prompts/` | AI agent instructions (`AGENTS.md`), symlinked to `~/.claude/CLAUDE.md` and `~/.config/opencode/AGENTS.md`; `context7.md` rule loaded by opencode via `instructions` |
-| `skills/` | agent skills (`skills/<name>/SKILL.md`), symlinked into `~/.claude/skills/` and `~/.config/opencode/skills/`; each `SKILL.md` is a symlink to the matching `prompts/<name>.md` (`/writer`, `/deslop`) |
-| `scripts/` | bootstrap and GCP helper scripts |
+| `skills/` | agent skills (`skills/<name>/SKILL.md`), symlinked into `~/.claude/skills/`, `~/.config/opencode/skills/` and `~/.agents/skills/` (GitLab Duo CLI); each `SKILL.md` is a symlink to the matching `prompts/<name>.md` |
+| `scripts/` | bootstrap, GCP and git worktree helper scripts |
 
 ## Install
 

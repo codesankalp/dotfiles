@@ -38,6 +38,8 @@ ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=4'
 [[ -f ~/.p10k.zsh ]] && source ~/.p10k.zsh
 
 export GOPATH=$HOME/go
+# Duo CLI ignores user-level skills without this.
+export GITLAB_ENABLE_GLOBAL_SKILLS=true
 
 # fzf
 [[ -f ~/.fzf.zsh ]] && source ~/.fzf.zsh
