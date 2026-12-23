@@ -117,7 +117,7 @@ alias ys="yarn start"
 alias hr="cd ~/dev/hr"
 
 #gitlab
-alias gl="cd ~/dev/gl"
+alias gl="cd ~/dev/gl/gitlab-caproni/repos"
 alias personal="cd ~/dev/personal"
 
 if [ -x "$(command -v eza)" ]; then
